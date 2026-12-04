@@ -204,7 +204,7 @@ const data = {
     email: contact.email,
     lineUrl: contact.lineUrl.startsWith("http") ? contact.lineUrl : "",
     address: contact.address,
-    openingHours: "",
+    openingHours: contact.openingHours,
     mapUrl: "",
     meterSizes: meterSizes.map(({ value, label }) => ({ value, label })),
     responseTime: "",

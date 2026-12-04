@@ -37,6 +37,7 @@ export const contact = {
   email: "info@evstar.co.th",
   lineUrl: "#line-oa", // TODO: LINE OA link from the client
   address: "41/58 ม. 6 ต.บางโฉลง อ.บางพลี จ.สมุทรปราการ 10540",
+  openingHours: "09:00–18:00 น.", // TODO: confirm days with the client
 };
 
 export const legalLinks: NavItem[] = [
