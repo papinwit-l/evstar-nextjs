@@ -30,12 +30,13 @@ export const company = {
   nameEn: "EVSTAR SOLUTIONS CO., LTD.",
 };
 
-// Fallback placeholders — real details are entered in WordPress
+// Fallback values — the live details are entered in WordPress (ตั้งค่าเว็บไซต์)
 export const contact = {
-  phone: "02 000 0000",
-  phoneHref: "tel:+6620000000",
-  email: "info@example.com", // TODO: real address once the domain is confirmed
-  lineUrl: "#line-oa",
+  phone: "063 792 9888",
+  phoneHref: "tel:+66637929888",
+  email: "info@evstar.co.th",
+  lineUrl: "#line-oa", // TODO: LINE OA link from the client
+  address: "41/58 ม. 6 ต.บางโฉลง อ.บางพลี จ.สมุทรปราการ 10540",
 };
 
 export const legalLinks: NavItem[] = [

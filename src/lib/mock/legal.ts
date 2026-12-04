@@ -82,7 +82,7 @@ export const privacyPolicy: LegalPageData = {
       id: "contact",
       title: "ติดต่อเรา",
       paragraphs: [
-        `หากมีคำถามเกี่ยวกับนโยบายนี้ หรือต้องการใช้สิทธิของท่าน ติดต่อ ${company.nameTh} โทร ${contact.phone} อีเมล ${contact.email} [ที่อยู่สำนักงาน]`,
+        `หากมีคำถามเกี่ยวกับนโยบายนี้ หรือต้องการใช้สิทธิของท่าน ติดต่อ ${company.nameTh} โทร ${contact.phone} อีเมล ${contact.email} ที่อยู่ ${contact.address}`,
       ],
     },
   ],

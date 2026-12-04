@@ -203,7 +203,7 @@ const data = {
     phone: contact.phone,
     email: contact.email,
     lineUrl: contact.lineUrl.startsWith("http") ? contact.lineUrl : "",
-    address: "",
+    address: contact.address,
     openingHours: "",
     mapUrl: "",
     meterSizes: meterSizes.map(({ value, label }) => ({ value, label })),
