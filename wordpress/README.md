@@ -54,6 +54,8 @@ Add above `/* That's all, stop editing! */`:
 ```php
 define( 'EVSTAR_NEXT_URL', 'https://www.<domain>' );          // no trailing slash
 define( 'EVSTAR_REVALIDATE_SECRET', '<long random string>' );  // same as REVALIDATE_SECRET in Next.js
+define( 'EVSTAR_LEAD_SECRET', '<another long random string>' ); // same as LEAD_SECRET in Next.js (quote form)
+define( 'EVSTAR_LEAD_RETENTION_DAYS', 730 );                    // optional: auto-delete leads older than this (PDPA)
 define( 'DISALLOW_FILE_EDIT', true );
 ```
 
@@ -84,13 +86,53 @@ stale data.
 | `WORDPRESS_GRAPHQL_URL` | `https://cms.<domain>/graphql` — unset = mock data |
 | `REVALIDATE_SECRET` | same as `EVSTAR_REVALIDATE_SECRET` |
 | `WP_REVALIDATE_SECONDS` | optional, default `3600` |
+| `LEAD_SECRET` | same as `EVSTAR_LEAD_SECRET` |
+| `RESEND_API_KEY`, `QUOTE_TO_EMAIL`, `QUOTE_FROM_EMAIL` | quote notification email — see `.env.example` |
+| `TURNSTILE_SECRET_KEY`, `NEXT_PUBLIC_TURNSTILE_SITE_KEY` | optional spam check, set both or neither |
 
 Every WordPress query is cached in the Next.js data cache with
 `revalidate: WP_REVALIDATE_SECONDS` and a tag. Edits refresh their tags
 immediately through `/api/revalidate`, so the time-based revalidate is only a
 safety net and can be raised (e.g. `86400`) to cut cache writes further.
 
-## 6. Domain and SSL
+## 6. Quote requests (leads)
+
+The quote form saves every request in WordPress, then emails a notification
+to EVSTAR (Resend). No customer email is sent; staff phone the customer and
+send the ใบเสนอราคา themselves.
+
+```
+Browser → Next.js server action (honeypot, Turnstile, validation)
+        → POST /wp-json/evstar/v1/quote   (x-evstar-lead-secret)
+        → post type quote_request, reference EVS-YYYY-NNNN
+        → notification email via Resend (Reply-To = customer)
+```
+
+- **wp-admin → คำขอใบเสนอราคา:** list with reference, name, phone, email,
+  interest, area and status; filter by month or status; search by any field.
+  A badge on the menu counts leads still marked ใหม่.
+- **Opening a lead:** the form data is read-only (with copy buttons for phone
+  and email), plus **สถานะ** (ใหม่ / ติดต่อแล้ว / เสนอราคาแล้ว / ปิดการขาย /
+  ไม่สนใจ) and **บันทึกภายใน**. Click **อัปเดต** to save.
+- **Export CSV** (button next to the filters) exports what the filters show.
+  UTF-8 with BOM so Thai opens correctly in Excel; phone numbers keep their 0.
+- **Users:** create staff accounts with the **ฝ่ายขาย** role. They only see
+  the leads (read, status, notes) and land there after login. Editors and
+  administrators can also delete and export.
+- **Rate limit:** 5 requests per visitor per 10 minutes. Email notifications
+  stop after 30 leads in a day (`EVSTAR_LEAD_NOTIFY_DAILY_CAP`), leads are
+  still saved.
+- **PDPA:** each lead stores when consent was given and the last-modified date
+  of the privacy policy at that time. With `EVSTAR_LEAD_RETENTION_DAYS` set, a
+  daily job permanently deletes older leads. To honour a deletion request,
+  trash the lead and empty the trash.
+- The recipient address is `QUOTE_TO_EMAIL` in Vercel, not a CMS field, so
+  CMS access cannot redirect leads.
+- On Cloudways, check that bot protection / the firewall does not block
+  `POST /wp-json/evstar/v1/quote` from Vercel (submit the form once after
+  deploying and look for the lead).
+
+## 7. Domain and SSL
 
 Point `cms.<domain>` at the Cloudways server, add it under Domain Management,
 and enable the free Let's Encrypt certificate. Then add the host to

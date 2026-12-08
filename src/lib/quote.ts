@@ -50,12 +50,49 @@ export type QuoteDefaults = {
 
 export type FieldErrors = Record<string, string>;
 
+/** Field values sent back after an error, so the form keeps what was typed */
+export type QuoteValues = Partial<Record<(typeof valueFields)[number], string>>;
+
 export type QuoteFormState = {
   status: "idle" | "success" | "error";
   errors: FieldErrors;
   /** Shown above the form when something failed outside a single field */
   message?: string;
+  values?: QuoteValues;
+  /** Increments per submit; the form remounts with `values` as defaults */
+  attempt?: number;
+  /** Lead reference from WordPress (EVS-2026-0001), shown after success */
+  reference?: string;
 };
+
+/** Fields the visitor fills in (also the keys of QuoteValues) */
+export const valueFields = [
+  "propertyType",
+  "meterSize",
+  "model",
+  "name",
+  "phone",
+  "email",
+  "lineId",
+  "area",
+  "note",
+  "intent",
+] as const;
+
+export function pickQuoteValues(form: FormData): QuoteValues {
+  const values: QuoteValues = {};
+  for (const key of valueFields) {
+    const value = String(form.get(key) ?? "").trim();
+    if (value) values[key] = value;
+  }
+  return values;
+}
+
+/** Hidden field bots tend to fill. A filled honeypot → pretend success, save nothing. */
+export const HONEYPOT_FIELD = "website";
+
+/** Hidden input the Turnstile widget adds to the form */
+export const TURNSTILE_RESPONSE_FIELD = "cf-turnstile-response";
 
 export const initialQuoteState: QuoteFormState = { status: "idle", errors: {} };
 
@@ -100,12 +137,55 @@ export function validateQuote(
   if (!phone) errors.phone = "กรอกเบอร์โทรศัพท์";
   else if (!phonePattern.test(phone)) errors.phone = "รูปแบบเบอร์โทรไม่ถูกต้อง";
 
+  // Required: staff email the ใบเสนอราคา after the call
   const email = get("email");
-  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+  if (!email) errors.email = "กรอกอีเมล";
+  else if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
     errors.email = "รูปแบบอีเมลไม่ถูกต้อง";
+
+  if (get("lineId").length > 60) errors.lineId = "LINE ID ยาวเกินไป";
+  if (get("area").length > 200) errors.area = "ข้อความยาวเกินไป";
+  if (get("note").length > 3000) errors.note = "ข้อความยาวเกินไป (ไม่เกิน 3,000 ตัวอักษร)";
 
   if (!form.get("consent"))
     errors.consent = "กรุณายอมรับนโยบายความเป็นส่วนตัวก่อนส่งข้อมูล";
 
   return errors;
+}
+
+/** Common typos in email domains → the domain the visitor probably meant. */
+const domainFixes: Record<string, string> = {
+  "gmail.con": "gmail.com",
+  "gmail.co": "gmail.com",
+  "gmail.cm": "gmail.com",
+  "gmai.com": "gmail.com",
+  "gmial.com": "gmail.com",
+  "gamil.com": "gmail.com",
+  "gmal.com": "gmail.com",
+  "gnail.com": "gmail.com",
+  "hotmail.con": "hotmail.com",
+  "hotmail.co": "hotmail.com",
+  "hotmial.com": "hotmail.com",
+  "hotmai.com": "hotmail.com",
+  "hotmil.com": "hotmail.com",
+  "hotamil.com": "hotmail.com",
+  "outlook.con": "outlook.com",
+  "outlok.com": "outlook.com",
+  "outllok.com": "outlook.com",
+  "yahoo.con": "yahoo.com",
+  "yaho.com": "yahoo.com",
+  "yahooo.com": "yahoo.com",
+  "icloud.con": "icloud.com",
+  "iclod.com": "icloud.com",
+};
+
+/** "somchai@gmial.com" → "somchai@gmail.com"; null when nothing looks wrong. */
+export function suggestEmail(raw: string): string | null {
+  const email = raw.trim();
+  const at = email.lastIndexOf("@");
+  if (at < 1) return null;
+  const domain = email.slice(at + 1).toLowerCase();
+  const fixed =
+    domainFixes[domain] ?? (domain.endsWith(".con") ? `${domain.slice(0, -4)}.com` : null);
+  return fixed ? `${email.slice(0, at + 1)}${fixed}` : null;
 }
