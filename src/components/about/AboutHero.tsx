@@ -8,7 +8,12 @@ const frame = "mt-[clamp(48px,6vw,72px)] aspect-[4/3] md:aspect-[21/9]";
 
 export function AboutHero({ data }: { data: AboutHeroData }) {
   return (
-    <section className="pt-[clamp(64px,9vw,112px)] text-center">
+    <section
+      className={`pt-[clamp(64px,9vw,112px)] text-center ${
+        // Without the photo frame (or its dev placeholder) the lead would touch the next band
+        data.image || process.env.NODE_ENV !== "production" ? "" : "pb-(--section-py)"
+      }`}
+    >
       <Container>
         {data.kicker && (
           <p className="text-[0.95rem] font-semibold text-accent-text">

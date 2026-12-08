@@ -27,7 +27,7 @@ export default async function QuotePage({ searchParams }: QuotePageProps) {
 
   return (
     <div className="py-(--band-py)">
-      <Container className="max-w-narrow">
+      <Container width="narrow">
         <h1 className="text-[clamp(2rem,4.4vw,3rem)] font-semibold leading-[1.2] tracking-[-0.02em]">
           <Phrases text={isSurvey ? page.surveyTitle : page.title} />
         </h1>

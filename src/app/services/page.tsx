@@ -22,7 +22,7 @@ export default async function ServicesPage() {
     <>
       <PageHero title={data.title} lead={data.lead} />
       <ServiceList items={data.services} />
-      <StepsSection data={data.process} className="bg-surface-dim" />
+      <StepsSection data={data.process} />
       <CtaSection data={data.cta} />
     </>
   );

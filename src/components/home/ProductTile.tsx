@@ -31,7 +31,9 @@ const styles = {
     section: "bg-black text-surface-dim",
     title: "text-[clamp(2.3rem,5.4vw,3.6rem)]",
     subtitle: "text-[clamp(1.1rem,2vw,1.6rem)] max-w-[30ch]",
-    image: "max-h-[min(52vh,480px)]",
+    // The DC photos are on white: frame them as a white stage instead of a stray white box
+    image:
+      "max-h-[min(52vh,480px)] rounded-t-[22px] bg-white px-[clamp(20px,4vw,48px)] pt-[clamp(20px,3vw,36px)]",
   },
   grid: {
     section: "bg-surface-dim min-h-[520px] lg:min-h-[580px]",

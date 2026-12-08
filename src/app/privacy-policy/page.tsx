@@ -33,7 +33,7 @@ export default async function PrivacyPolicyPage() {
 
   return (
     <div className="py-(--band-py)">
-      <Container className="max-w-[70ch]">
+      <Container width="text">
         <h1 className="text-[clamp(2rem,4.4vw,3rem)] font-semibold leading-[1.2] tracking-[-0.02em]">
           {data.title}
         </h1>

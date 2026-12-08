@@ -10,13 +10,21 @@ const frame = "aspect-[4/3] md:aspect-[4/5]";
 /** Photo beside a short narrative. Stacks (photo first) below md. */
 export function StorySection({ data }: { data: StoryData }) {
   const [intro, ...rest] = data.paragraphs;
+  // In production a missing photo renders nothing, so don't keep an empty column for it
+  const twoColumns = Boolean(data.image) || process.env.NODE_ENV !== "production";
 
   return (
     <section
       aria-labelledby="story-title"
       className="bg-surface-dim py-(--section-py)"
     >
-      <Container className="grid items-center gap-[clamp(32px,6vw,96px)] md:grid-cols-2">
+      <Container
+        width={twoColumns ? "page" : "narrow"}
+        className={cn(
+          "grid items-center gap-[clamp(32px,6vw,96px)]",
+          twoColumns && "md:grid-cols-2",
+        )}
+      >
         {data.image ? (
           <div
             className={cn(
