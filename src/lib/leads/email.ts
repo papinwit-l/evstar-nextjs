@@ -1,81 +1,111 @@
+import nodemailer, { type Transporter } from "nodemailer";
 import { telHref } from "@/lib/api/settings";
-import type { Lead, SavedLead } from "@/lib/leads/types";
+import type { Lead } from "@/lib/leads/types";
 
 /**
- * Notification to EVSTAR staff for a new quote request, sent with Resend.
+ * Notification to EVSTAR staff for a new quote request.
  *
- *   RESEND_API_KEY    sending-access key
- *   QUOTE_TO_EMAIL    recipients, comma-separated (kept out of the CMS on purpose)
- *   QUOTE_FROM_EMAIL  e.g. "EVSTAR Website <noreply@mail.evstarthailand.com>";
- *                     until the domain is verified, onboarding@resend.dev
- *                     (which only delivers to the Resend account's own address)
+ * Sent through Gmail (SMTP + App Password) when these are set:
+ *   GMAIL_USER          the sending Gmail address (TYN account)
+ *   GMAIL_APP_PASSWORD  16-character App Password (Google Account → Security)
+ *   QUOTE_FROM_NAME     optional display name, default "EVSTAR Website"
+ * Otherwise through Resend, if RESEND_API_KEY is set (fallback, needs a
+ * verified domain to deliver beyond the account's own address).
+ *
+ * Recipients come from WordPress (admin-only setting); QUOTE_TO_EMAIL
+ * (comma-separated) is used when WordPress gives none, e.g. in development.
  *
  * Reply-To is the customer, so staff can answer straight from their inbox.
  * No email goes to the customer.
  */
 
-const RESEND_URL = "https://api.resend.com/emails";
-const DEFAULT_FROM = "EVSTAR Website <onboarding@resend.dev>";
+const gmailUser = process.env.GMAIL_USER?.trim();
+const gmailPassword = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, ""); // Google shows it in groups of 4
+const resendKey = process.env.RESEND_API_KEY?.trim();
 
-export const isEmailConfigured = Boolean(
-  process.env.RESEND_API_KEY && process.env.QUOTE_TO_EMAIL,
-);
+const provider: "gmail" | "resend" | null =
+  gmailUser && gmailPassword ? "gmail" : resendKey ? "resend" : null;
 
-type NotifyOptions = {
-  saved: SavedLead | null;
-  /** WordPress was configured but saving failed: warn staff the lead exists only in this email */
-  saveFailed: boolean;
+export const isEmailConfigured = provider !== null;
+
+export const fallbackRecipients = (process.env.QUOTE_TO_EMAIL ?? "")
+  .split(",")
+  .map((address) => address.trim())
+  .filter(Boolean);
+
+export type NotifyOptions = {
+  to: string[];
+  reference: string;
+  submittedAt: string;
+  /** Link to the Google Sheet, shown as a button */
+  sheetUrl?: string;
+  /** Warnings shown at the top, e.g. the lead could not be saved to the sheet */
+  warnings?: string[];
 };
 
-export async function sendLeadNotification(
-  lead: Lead,
-  { saved, saveFailed }: NotifyOptions,
-): Promise<void> {
-  const apiKey = process.env.RESEND_API_KEY;
-  const to = (process.env.QUOTE_TO_EMAIL ?? "")
-    .split(",")
-    .map((address) => address.trim())
-    .filter(Boolean);
-  if (!apiKey || to.length === 0) {
-    throw new Error("RESEND_API_KEY or QUOTE_TO_EMAIL is not set");
+export type Notification = { subject: string; html: string; text: string };
+
+export async function sendLeadNotification(lead: Lead, options: NotifyOptions): Promise<void> {
+  if (!provider) throw new Error("Email is not configured (GMAIL_USER/GMAIL_APP_PASSWORD or RESEND_API_KEY)");
+  if (options.to.length === 0) throw new Error("No notification recipients");
+
+  const message = buildNotification(lead, options);
+  const fromName = process.env.QUOTE_FROM_NAME?.trim() || "EVSTAR Website";
+
+  if (provider === "gmail") {
+    await gmailTransport().sendMail({
+      from: { name: fromName, address: gmailUser! },
+      to: options.to,
+      replyTo: lead.email,
+      subject: message.subject,
+      html: message.html,
+      text: message.text,
+    });
+    return;
   }
 
-  const res = await fetch(RESEND_URL, {
+  const res = await fetch("https://api.resend.com/emails", {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${apiKey}`,
+      Authorization: `Bearer ${resendKey}`,
       "Content-Type": "application/json",
-      // A retry of the same lead is not sent twice
-      ...(saved ? { "Idempotency-Key": `lead-${saved.reference}` } : {}),
+      "Idempotency-Key": `lead-${options.reference}`,
     },
     body: JSON.stringify({
-      from: process.env.QUOTE_FROM_EMAIL || DEFAULT_FROM,
-      to,
+      from: process.env.QUOTE_FROM_EMAIL || `${fromName} <onboarding@resend.dev>`,
+      to: options.to,
       reply_to: lead.email,
-      subject: subjectFor(lead, saved),
-      html: renderHtml(lead, saved, saveFailed),
-      text: renderText(lead, saved, saveFailed),
+      subject: message.subject,
+      html: message.html,
+      text: message.text,
     }),
     cache: "no-store",
     signal: AbortSignal.timeout(10_000),
   });
-
   if (!res.ok) {
-    const detail = (await res.text()).slice(0, 300);
-    throw new Error(`Resend responded ${res.status}: ${detail}`);
+    throw new Error(`Resend responded ${res.status}: ${(await res.text()).slice(0, 300)}`);
   }
+}
+
+let transport: Transporter | null = null;
+
+function gmailTransport() {
+  transport ??= nodemailer.createTransport({
+    host: "smtp.gmail.com",
+    port: 465,
+    secure: true,
+    auth: { user: gmailUser, pass: gmailPassword },
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 15_000,
+  });
+  return transport;
 }
 
 /* --- Content ------------------------------------------------------------ */
 
-/** "ADC002 — DC Fast 120–180 kW" → "ADC002" */
+/** "ADC002 — DC Fast Charger · 120–180 kW" → "ADC002" */
 const shortModel = (label: string) => label.split(" — ")[0];
-
-function subjectFor(lead: Lead, saved: SavedLead | null) {
-  const interest = lead.modelLabel ? shortModel(lead.modelLabel) : lead.propertyTypeLabel;
-  const ref = saved ? `[${saved.reference}] ` : "";
-  return `${ref}${lead.intentLabel}ใหม่ – ${lead.name}${interest ? ` (${interest})` : ""}`;
-}
 
 function rows(lead: Lead): [string, string][] {
   return [
@@ -107,7 +137,13 @@ const MUTED = "#5F6368";
 const GOLD = "#E19E00";
 const GOLD_TEXT = "#8F6300";
 
-function renderHtml(lead: Lead, saved: SavedLead | null, saveFailed: boolean) {
+export function buildNotification(lead: Lead, options: NotifyOptions): Notification {
+  const interest = lead.modelLabel ? shortModel(lead.modelLabel) : lead.propertyTypeLabel;
+  const subject = `[${options.reference}] ${lead.intentLabel}ใหม่ – ${lead.name}${interest ? ` (${interest})` : ""}`;
+  return { subject, html: renderHtml(lead, options), text: renderText(lead, options) };
+}
+
+function renderHtml(lead: Lead, { reference, submittedAt, sheetUrl, warnings = [] }: NotifyOptions) {
   const tableRows = rows(lead)
     .map(([label, value]) => {
       let cell = value ? escape(value).replace(/\n/g, "<br>") : "–";
@@ -121,15 +157,15 @@ function renderHtml(lead: Lead, saved: SavedLead | null, saveFailed: boolean) {
     })
     .join("");
 
-  const warning = saveFailed
-    ? `<p style="margin:0 0 20px;padding:12px 14px;border-radius:10px;background:#FDECEC;color:#8A1C1C">
-        ⚠️ คำขอนี้บันทึกลงระบบหลังบ้านไม่สำเร็จ ข้อมูลมีอยู่ในอีเมลนี้เท่านั้น กรุณาเก็บอีเมลนี้ไว้
-      </p>`
-    : "";
+  const warningHtml = warnings
+    .map(
+      (warning) => `<p style="margin:0 0 12px;padding:12px 14px;border-radius:10px;background:#FDECEC;color:#8A1C1C">⚠️ ${escape(warning)}</p>`,
+    )
+    .join("");
 
-  const button = saved?.adminUrl
+  const button = sheetUrl
     ? `<p style="margin:24px 0 0">
-        <a href="${escape(saved.adminUrl)}" style="display:inline-block;padding:12px 22px;border-radius:999px;background:${GOLD};color:${INK};font-weight:600;text-decoration:none">เปิดดูในระบบ</a>
+        <a href="${escape(sheetUrl)}" style="display:inline-block;padding:12px 22px;border-radius:999px;background:${GOLD};color:${INK};font-weight:600;text-decoration:none">เปิด Google Sheet</a>
       </p>`
     : "";
 
@@ -139,9 +175,10 @@ function renderHtml(lead: Lead, saved: SavedLead | null, saveFailed: boolean) {
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;margin:0 auto;background:#FFFFFF;border-radius:14px;overflow:hidden">
     <tr><td style="height:6px;background:${GOLD}"></td></tr>
     <tr><td style="padding:28px 28px 32px">
-      <p style="margin:0;color:${GOLD_TEXT};font-size:13px;font-weight:600">${escape(lead.intentLabel)}${saved ? ` · ${escape(saved.reference)}` : ""}</p>
-      <h1 style="margin:6px 0 20px;font-size:22px;line-height:1.35">${escape(lead.name)}</h1>
-      ${warning}
+      <p style="margin:0;color:${GOLD_TEXT};font-size:13px;font-weight:600">${escape(lead.intentLabel)} · ${escape(reference)}</p>
+      <h1 style="margin:6px 0 4px;font-size:22px;line-height:1.35">${escape(lead.name)}</h1>
+      <p style="margin:0 0 20px;color:${MUTED};font-size:13px">ส่งเมื่อ ${escape(submittedAt)}</p>
+      ${warningHtml}
       <p style="margin:0 0 4px;color:${MUTED};font-size:13px">โทรกลับลูกค้า</p>
       <p style="margin:0 0 24px;font-size:24px;font-weight:700">
         <a href="${escape(telHref(lead.phone))}" style="color:${INK};text-decoration:none">${escape(lead.phone)}</a>
@@ -157,15 +194,15 @@ function renderHtml(lead: Lead, saved: SavedLead | null, saveFailed: boolean) {
 </html>`;
 }
 
-function renderText(lead: Lead, saved: SavedLead | null, saveFailed: boolean) {
+function renderText(lead: Lead, { reference, submittedAt, sheetUrl, warnings = [] }: NotifyOptions) {
   const lines = [
-    `${lead.intentLabel}${saved ? ` ${saved.reference}` : ""}`,
+    `${lead.intentLabel} ${reference}`,
+    `ส่งเมื่อ ${submittedAt}`,
     "",
-    ...(saveFailed
-      ? ["⚠️ บันทึกลงระบบหลังบ้านไม่สำเร็จ ข้อมูลมีอยู่ในอีเมลนี้เท่านั้น", ""]
-      : []),
+    ...warnings.map((warning) => `⚠️ ${warning}`),
+    ...(warnings.length ? [""] : []),
     ...rows(lead).map(([label, value]) => `${label}: ${value || "–"}`),
   ];
-  if (saved?.adminUrl) lines.push("", `เปิดดูในระบบ: ${saved.adminUrl}`);
+  if (sheetUrl) lines.push("", `Google Sheet: ${sheetUrl}`);
   return lines.join("\n");
 }

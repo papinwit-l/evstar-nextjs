@@ -2,8 +2,10 @@
 /**
  * Site Settings options page — replaces the placeholders in src/lib/site.ts.
  *
- * The quote recipient email is deliberately NOT here: it lives in a Next.js
- * environment variable so CMS access cannot redirect leads.
+ * The quote form's Google Sheet and notification emails are deliberately NOT
+ * here: this page is editable by Editors and exposed in GraphQL. They live on
+ * the admin-only page in inc/leads.php so only administrators can change where
+ * customer data goes.
  */
 
 defined( 'ABSPATH' ) || exit;

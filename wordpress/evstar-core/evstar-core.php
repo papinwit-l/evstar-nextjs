@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name:       EVSTAR Core
- * Description:       Headless CMS setup for the EVSTAR Next.js site — post types, field groups, site settings, quote leads, revalidation and admin clean-up.
- * Version:           0.2.0
+ * Description:       Headless CMS setup for the EVSTAR Next.js site — post types, field groups, site settings, quote form settings, revalidation and admin clean-up.
+ * Version:           0.3.0
  * Requires at least: 6.5
  * Requires PHP:      8.1
  * Author:            EVSTAR web team
@@ -17,12 +17,12 @@
  *   define( 'EVSTAR_NEXT_URL', 'https://www.example.com' );   // Next.js site, no trailing slash
  *   define( 'EVSTAR_REVALIDATE_SECRET', 'long-random-string' ); // same value as REVALIDATE_SECRET in Next.js
  *   define( 'EVSTAR_LEAD_SECRET', 'another-long-random-string' ); // same value as LEAD_SECRET in Next.js (quote form)
- *   define( 'EVSTAR_LEAD_RETENTION_DAYS', 730 );                  // optional, see inc/leads.php
+ *   define( 'EVSTAR_GOOGLE_SA_EMAIL', 'name@project.iam.gserviceaccount.com' ); // shown on the quote form settings page
  */
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'EVSTAR_CORE_VERSION', '0.2.0' );
+define( 'EVSTAR_CORE_VERSION', '0.3.0' );
 define( 'EVSTAR_CORE_DIR', plugin_dir_path( __FILE__ ) );
 
 require_once EVSTAR_CORE_DIR . 'inc/post-types.php';
@@ -42,8 +42,6 @@ function evstar_activate(): void {
 	evstar_register_taxonomies();
 	evstar_seed_terms();
 	evstar_ensure_pages();
-	evstar_register_lead_post_type();
-	evstar_lead_setup_roles();
 	flush_rewrite_rules();
 }
 

@@ -16,13 +16,13 @@ export type Lead = {
   note: string;
 };
 
-/** What WordPress returns after saving a lead. */
-export type SavedLead = {
-  id: number;
-  /** EVS-2026-0001 */
+/** What WordPress returns for each submission: the next reference + where to send the lead. */
+export type LeadTicket = {
+  /** EVS-261209-001 — daily sequence, Asia/Bangkok */
   reference: string;
-  /** wp-admin edit screen of the lead */
-  adminUrl: string;
-  /** false once the day's notification cap is reached (lead is still saved) */
-  notify: boolean;
+  /** Google Sheet ID from the admin-only settings ("" when not set) */
+  sheetId: string;
+  sheetUrl: string;
+  /** Notification recipients from the admin-only settings */
+  notifyTo: string[];
 };

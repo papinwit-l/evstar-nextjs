@@ -1,181 +1,157 @@
 <?php
 /**
- * Quote requests (leads) from the Next.js quote form.
+ * Quote form — settings and reference numbers. Leads themselves are stored
+ * in Google Sheets by the Next.js site, not in WordPress.
  *
  *   Next.js server action
- *     POST /wp-json/evstar/v1/quote
+ *     POST /wp-json/evstar/v1/quote-ticket
  *     x-evstar-lead-secret: {EVSTAR_LEAD_SECRET}
- *     { name, phone, email, ... , consent: true, ip }
- *   → private post type `quote_request`, reference EVS-YYYY-NNNN
- *   ← { id, reference, adminUrl, notify }
+ *     { ip }
+ *   ← { reference: "EVS-261209-001", sheetId, sheetUrl, notifyTo: [...] }
  *
- * Leads are never public: the post type is not in REST, GraphQL, search or
- * the front end. Staff see them in wp-admin → คำขอใบเสนอราคา.
+ * - Reference numbers restart at 001 every day (Asia/Bangkok). The counter is
+ *   one row per day in wp_options, incremented atomically in MySQL, so two
+ *   leads never get the same number. Counters older than 30 days are deleted
+ *   by a daily job.
+ * - Settings → ฟอร์มขอใบเสนอราคา (administrators only): Google Sheet URL,
+ *   notification emails, counter table and clear buttons. These settings
+ *   decide where customer data goes, so they are not editable by Editors and
+ *   are not exposed in GraphQL.
  *
  * wp-config.php:
- *   define( 'EVSTAR_LEAD_SECRET', '<long random string>' );  // required, same as LEAD_SECRET in Next.js
- *   define( 'EVSTAR_LEAD_RETENTION_DAYS', 730 );             // optional: delete leads older than this (PDPA)
- *   define( 'EVSTAR_LEAD_NOTIFY_DAILY_CAP', 30 );            // optional: stop email notifications after N leads/day
- *
- * Roles:
- *   - administrator, editor: everything, incl. delete and CSV export
- *   - ฝ่ายขาย (evstar_sales): read leads, change status and notes; nothing else in wp-admin
+ *   define( 'EVSTAR_LEAD_SECRET', '<long random string>' );          // required, = LEAD_SECRET in Next.js
+ *   define( 'EVSTAR_GOOGLE_SA_EMAIL', 'xxx@yyy.iam.gserviceaccount.com' ); // shown as "share the sheet with"
  */
 
 defined( 'ABSPATH' ) || exit;
 
-const EVSTAR_LEAD_TYPE = 'quote_request';
+const EVSTAR_QUOTE_TZ          = 'Asia/Bangkok';
+const EVSTAR_QUOTE_SEQ_PREFIX  = 'evstar_qseq_';
+const EVSTAR_QUOTE_KEEP_DAYS   = 30;
+const EVSTAR_QUOTE_RATE_MAX    = 5; // requests per visitor per 10 minutes
+const EVSTAR_QUOTE_PAGE        = 'evstar-quote-form';
 
-/** Submissions allowed per visitor IP per 10 minutes. */
-const EVSTAR_LEAD_RATE_MAX = 5;
+/* --- Helpers ------------------------------------------------------------ */
 
-/* --- Definitions -------------------------------------------------------- */
-
-/** @return array<string,string> status => label */
-function evstar_lead_statuses(): array {
-	return [
-		'new'       => 'ใหม่',
-		'contacted' => 'ติดต่อแล้ว',
-		'quoted'    => 'เสนอราคาแล้ว',
-		'won'       => 'ปิดการขาย',
-		'lost'      => 'ไม่สนใจ',
-	];
+function evstar_quote_now(): DateTimeImmutable {
+	return new DateTimeImmutable( 'now', new DateTimeZone( EVSTAR_QUOTE_TZ ) );
 }
 
-/**
- * Lead fields: key => [label, max length]. Stored as `_evstar_<key>` meta.
- * Choice fields store the label shown to the visitor (so old leads still read
- * correctly after the options change) plus the code in `_evstar_<key>_code`.
- */
-function evstar_lead_fields(): array {
-	return [
-		'name'          => [ 'ชื่อผู้ติดต่อ', 100 ],
-		'phone'         => [ 'เบอร์โทร', 30 ],
-		'email'         => [ 'อีเมล', 254 ],
-		'line_id'       => [ 'LINE ID', 60 ],
-		'area'          => [ 'พื้นที่ติดตั้ง', 200 ],
-		'intent'        => [ 'ประเภทคำขอ', 100 ],
-		'property_type' => [ 'สถานที่ติดตั้ง', 100 ],
-		'meter_size'    => [ 'ขนาดมิเตอร์', 100 ],
-		'model'         => [ 'รุ่นที่สนใจ', 200 ],
-		'note'          => [ 'รายละเอียดเพิ่มเติม', 3000 ],
-	];
+/** "https://docs.google.com/spreadsheets/d/<id>/edit#gid=0" (or a bare id) → id */
+function evstar_quote_sheet_id( string $url ): string {
+	$url = trim( $url );
+	if ( preg_match( '#/spreadsheets/d/([a-zA-Z0-9_-]{20,})#', $url, $m ) ) {
+		return $m[1];
+	}
+	return preg_match( '/^[a-zA-Z0-9_-]{20,}$/', $url ) ? $url : '';
 }
 
-/** JSON key from Next.js => [field key, JSON key of its code or null]. */
-function evstar_lead_payload_map(): array {
-	return [
-		'name'              => [ 'name', null ],
-		'phone'             => [ 'phone', null ],
-		'email'             => [ 'email', null ],
-		'lineId'            => [ 'line_id', null ],
-		'area'              => [ 'area', null ],
-		'intentLabel'       => [ 'intent', 'intent' ],
-		'propertyTypeLabel' => [ 'property_type', 'propertyType' ],
-		'meterSizeLabel'    => [ 'meter_size', 'meterSize' ],
-		'modelLabel'        => [ 'model', 'model' ],
-		'note'              => [ 'note', null ],
-	];
-}
-
-function evstar_lead_meta( int $post_id, string $key ): string {
-	return (string) get_post_meta( $post_id, '_evstar_' . $key, true );
-}
-
-/* --- Post type and roles ------------------------------------------------ */
-
-add_action( 'init', 'evstar_register_lead_post_type' );
-
-function evstar_register_lead_post_type(): void {
-	register_post_type( EVSTAR_LEAD_TYPE, [
-		'labels'              => [
-			'name'               => 'คำขอใบเสนอราคา',
-			'singular_name'      => 'คำขอใบเสนอราคา',
-			'menu_name'          => 'คำขอใบเสนอราคา',
-			'all_items'          => 'คำขอทั้งหมด',
-			'edit_item'          => 'รายละเอียดคำขอ',
-			'search_items'       => 'ค้นหาคำขอ',
-			'not_found'          => 'ยังไม่มีคำขอ',
-			'not_found_in_trash' => 'ไม่มีคำขอในถังขยะ',
-		],
-		'public'              => false,
-		'publicly_queryable'  => false,
-		'exclude_from_search' => true,
-		'show_ui'             => true,
-		'show_in_menu'        => true,
-		'show_in_admin_bar'   => false,
-		'show_in_nav_menus'   => false,
-		'show_in_rest'        => false,
-		'show_in_graphql'     => false,
-		'query_var'           => false,
-		'rewrite'             => false,
-		'has_archive'         => false,
-		'menu_icon'           => 'dashicons-email-alt',
-		'menu_position'       => 4,
-		'supports'            => false, // no title/editor: the details are read-only meta
-		'capability_type'     => [ 'lead', 'leads' ],
-		'map_meta_cap'        => true,
-		'capabilities'        => [ 'create_posts' => 'do_not_allow' ], // leads only come from the website
-	] );
-}
-
-function evstar_lead_setup_roles(): void {
-	$all = [
-		'edit_leads', 'edit_others_leads', 'edit_published_leads', 'edit_private_leads',
-		'publish_leads', 'read_private_leads',
-		'delete_leads', 'delete_others_leads', 'delete_published_leads', 'delete_private_leads',
-		'export_leads',
-	];
-	foreach ( [ 'administrator', 'editor' ] as $role_name ) {
-		$role = get_role( $role_name );
-		if ( $role ) {
-			foreach ( $all as $cap ) {
-				$role->add_cap( $cap );
-			}
+/** @return string[] valid addresses from a comma/newline separated list */
+function evstar_quote_parse_emails( string $raw ): array {
+	$emails = [];
+	foreach ( preg_split( '/[\s,;]+/', $raw ) as $part ) {
+		$email = sanitize_email( $part );
+		if ( $email && is_email( $email ) ) {
+			$emails[] = $email;
 		}
 	}
-
-	// Recreated so capability changes in new plugin versions apply.
-	remove_role( 'evstar_sales' );
-	add_role( 'evstar_sales', 'ฝ่ายขาย', [
-		'read'                 => true,
-		'edit_leads'           => true,
-		'edit_others_leads'    => true,
-		'edit_published_leads' => true,
-		'read_private_leads'   => true,
-	] );
+	return array_values( array_unique( $emails ) );
 }
 
-add_action( 'admin_init', function () {
-	if ( get_option( 'evstar_leads_version' ) !== EVSTAR_CORE_VERSION ) {
-		evstar_lead_setup_roles();
-		update_option( 'evstar_leads_version', EVSTAR_CORE_VERSION, false );
+function evstar_quote_settings(): array {
+	$sheet_id = (string) get_option( 'evstar_quote_sheet_id', '' );
+	return [
+		'sheetId'  => $sheet_id,
+		'sheetUrl' => $sheet_id ? 'https://docs.google.com/spreadsheets/d/' . $sheet_id . '/edit' : '',
+		'notifyTo' => (array) get_option( 'evstar_quote_notify_emails', [] ),
+	];
+}
+
+/* --- Daily counter ------------------------------------------------------ */
+
+/** Next reference for today, e.g. EVS-261209-001. Atomic. */
+function evstar_quote_next_reference(): string {
+	global $wpdb;
+
+	$now    = evstar_quote_now();
+	$option = EVSTAR_QUOTE_SEQ_PREFIX . $now->format( 'Ymd' );
+	add_option( $option, '0', '', false ); // no-op when today's row exists
+
+	$wpdb->query( $wpdb->prepare(
+		"UPDATE {$wpdb->options} SET option_value = LAST_INSERT_ID(option_value + 1) WHERE option_name = %s",
+		$option
+	) );
+	$number = (int) $wpdb->get_var( 'SELECT LAST_INSERT_ID()' );
+	wp_cache_delete( $option, 'options' );
+
+	return sprintf( 'EVS-%s-%03d', $now->format( 'ymd' ), $number );
+}
+
+/** @return array<string,int> Ymd => count, newest first */
+function evstar_quote_counters(): array {
+	global $wpdb;
+	$rows = $wpdb->get_results( $wpdb->prepare(
+		"SELECT option_name, option_value FROM {$wpdb->options} WHERE option_name LIKE %s",
+		$wpdb->esc_like( EVSTAR_QUOTE_SEQ_PREFIX ) . '%'
+	) );
+	$counters = [];
+	foreach ( $rows as $row ) {
+		$date = substr( $row->option_name, strlen( EVSTAR_QUOTE_SEQ_PREFIX ) );
+		if ( preg_match( '/^\d{8}$/', $date ) ) {
+			$counters[ $date ] = (int) $row->option_value;
+		}
+	}
+	krsort( $counters );
+	return $counters;
+}
+
+/** Delete counters for the given Ymd dates. */
+function evstar_quote_delete_counters( array $dates ): int {
+	$deleted = 0;
+	foreach ( $dates as $date ) {
+		if ( preg_match( '/^\d{8}$/', (string) $date ) && delete_option( EVSTAR_QUOTE_SEQ_PREFIX . $date ) ) {
+			$deleted++;
+		}
+	}
+	return $deleted;
+}
+
+function evstar_quote_log( string $action ): void {
+	$log   = (array) get_option( 'evstar_quote_log', [] );
+	$user  = wp_get_current_user();
+	array_unshift( $log, [
+		'time'   => evstar_quote_now()->format( 'Y-m-d H:i' ),
+		'user'   => $user->exists() ? $user->display_name : 'ระบบ',
+		'action' => $action,
+	] );
+	update_option( 'evstar_quote_log', array_slice( $log, 0, 20 ), false );
+}
+
+/* Daily clean-up of counters older than EVSTAR_QUOTE_KEEP_DAYS. */
+
+add_action( 'init', function () {
+	if ( ! wp_next_scheduled( 'evstar_quote_cleanup' ) ) {
+		wp_schedule_event( time() + HOUR_IN_SECONDS, 'daily', 'evstar_quote_cleanup' );
 	}
 } );
 
-/** Leads stay "publish" (the internal status is meta), also after restoring from the trash. */
-add_filter( 'wp_insert_post_data', function ( array $data ) {
-	if ( EVSTAR_LEAD_TYPE === $data['post_type'] && 'trash' !== $data['post_status'] ) {
-		$data['post_status'] = 'publish';
-	}
-	return $data;
+add_action( 'evstar_quote_cleanup', function () {
+	$cutoff = evstar_quote_now()->modify( '-' . EVSTAR_QUOTE_KEEP_DAYS . ' days' )->format( 'Ymd' );
+	$old    = array_filter( array_keys( evstar_quote_counters() ), fn( $date ) => $date < $cutoff );
+	evstar_quote_delete_counters( $old );
 } );
 
-add_filter( 'wp_untrash_post_status', function ( string $status, int $post_id ) {
-	return EVSTAR_LEAD_TYPE === get_post_type( $post_id ) ? 'publish' : $status;
-}, 10, 2 );
-
-/* --- REST endpoint (called by Next.js only) ---------------------------- */
+/* --- REST endpoint (Next.js only) --------------------------------------- */
 
 add_action( 'rest_api_init', function () {
-	register_rest_route( 'evstar/v1', '/quote', [
+	register_rest_route( 'evstar/v1', '/quote-ticket', [
 		'methods'             => 'POST',
-		'callback'            => 'evstar_lead_rest_create',
-		'permission_callback' => 'evstar_lead_rest_permission',
+		'callback'            => 'evstar_quote_rest_ticket',
+		'permission_callback' => 'evstar_quote_rest_permission',
 	] );
 } );
 
-function evstar_lead_rest_permission( WP_REST_Request $request ) {
+function evstar_quote_rest_permission( WP_REST_Request $request ) {
 	if ( ! defined( 'EVSTAR_LEAD_SECRET' ) || strlen( (string) EVSTAR_LEAD_SECRET ) < 16 ) {
 		return new WP_Error( 'evstar_not_configured', 'Lead endpoint is not configured', [ 'status' => 503 ] );
 	}
@@ -186,517 +162,262 @@ function evstar_lead_rest_permission( WP_REST_Request $request ) {
 	return true;
 }
 
-function evstar_lead_rest_create( WP_REST_Request $request ) {
-	$params = $request->get_json_params();
-	if ( ! is_array( $params ) ) {
-		return new WP_Error( 'evstar_invalid', 'Invalid JSON', [ 'status' => 400 ] );
-	}
+function evstar_quote_rest_ticket( WP_REST_Request $request ) {
+	$params = (array) $request->get_json_params();
 
-	$fields = evstar_lead_fields();
-	$values = [];
-	$codes  = [];
-	foreach ( evstar_lead_payload_map() as $json_key => [ $field, $code_key ] ) {
-		$raw = (string) ( $params[ $json_key ] ?? '' );
-		$max = $fields[ $field ][1];
-		$values[ $field ] = 'note' === $field
-			? mb_substr( sanitize_textarea_field( $raw ), 0, $max )
-			: mb_substr( sanitize_text_field( $raw ), 0, $max );
-		if ( $code_key ) {
-			$codes[ $field ] = sanitize_key( (string) ( $params[ $code_key ] ?? '' ) );
-		}
-	}
-	$values['email'] = sanitize_email( $values['email'] );
-
-	if ( '' === $values['name'] || '' === $values['phone'] || ! is_email( $values['email'] ) || empty( $params['consent'] ) ) {
-		return new WP_Error( 'evstar_invalid', 'Missing required fields', [ 'status' => 400 ] );
-	}
-
-	// Rate limit per visitor. Requests all come from Vercel, so Next.js passes
-	// the visitor's IP; only a salted hash is kept, in a 10-minute transient.
+	// Requests all come from Vercel, so Next.js passes the visitor's IP; only a
+	// salted hash is kept, in a 10-minute transient.
 	$ip = (string) ( $params['ip'] ?? '' );
 	if ( '' !== $ip ) {
-		$key   = 'evstar_lead_rl_' . md5( $ip . wp_salt( 'nonce' ) );
+		$key   = 'evstar_quote_rl_' . md5( $ip . wp_salt( 'nonce' ) );
 		$count = (int) get_transient( $key );
-		if ( $count >= EVSTAR_LEAD_RATE_MAX ) {
+		if ( $count >= EVSTAR_QUOTE_RATE_MAX ) {
 			return new WP_Error( 'evstar_rate_limited', 'Too many requests', [ 'status' => 429 ] );
 		}
 		set_transient( $key, $count + 1, 10 * MINUTE_IN_SECONDS );
 	}
 
-	$reference = evstar_lead_next_reference();
-
-	$post_id = wp_insert_post( [
-		'post_type'    => EVSTAR_LEAD_TYPE,
-		'post_status'  => 'publish',
-		'post_title'   => $reference . ' · ' . $values['name'],
-		// Not shown anywhere; makes the admin search find leads by phone, email, area…
-		'post_content' => implode( "\n", array_filter( array_merge( [ $reference ], $values ) ) ),
-		'post_author'  => 0,
-	], true );
-
-	if ( is_wp_error( $post_id ) ) {
-		return new WP_Error( 'evstar_save_failed', $post_id->get_error_message(), [ 'status' => 500 ] );
-	}
-
-	foreach ( $values as $field => $value ) {
-		update_post_meta( $post_id, '_evstar_' . $field, $value );
-	}
-	foreach ( $codes as $field => $code ) {
-		update_post_meta( $post_id, '_evstar_' . $field . '_code', $code );
-	}
-	update_post_meta( $post_id, '_evstar_reference', $reference );
-	update_post_meta( $post_id, '_evstar_status', 'new' );
-	update_post_meta( $post_id, '_evstar_notes', '' );
-
-	// PDPA: when consent was given, and which version of the policy was live.
-	update_post_meta( $post_id, '_evstar_consent_at', wp_date( 'Y-m-d H:i:s' ) );
-	$policy_id = evstar_page_id( 'privacy-policy' );
-	if ( $policy_id ) {
-		update_post_meta( $post_id, '_evstar_policy_version', (string) get_post_modified_time( 'Y-m-d H:i', false, $policy_id ) );
-	}
-
-	delete_transient( 'evstar_lead_new_count' );
-
-	return new WP_REST_Response( [
-		'id'        => $post_id,
-		'reference' => $reference,
-		'adminUrl'  => admin_url( 'post.php?post=' . $post_id . '&action=edit' ),
-		'notify'    => evstar_lead_count_today() <= evstar_lead_notify_cap(),
-	], 201 );
+	return new WP_REST_Response( array_merge(
+		[ 'reference' => evstar_quote_next_reference() ],
+		evstar_quote_settings()
+	), 200 );
 }
 
-/** EVS-2026-0001, EVS-2026-0002 … — numbering restarts each year. Atomic, so two leads never share a number. */
-function evstar_lead_next_reference(): string {
-	global $wpdb;
+/* --- Admin page: ตั้งค่าเว็บไซต์ → ฟอร์มขอใบเสนอราคา (administrators) ------ */
 
-	$year   = wp_date( 'Y' );
-	$option = 'evstar_lead_seq_' . $year;
-	add_option( $option, '0', '', false ); // no-op when it exists
-
-	$wpdb->query( $wpdb->prepare(
-		"UPDATE {$wpdb->options} SET option_value = LAST_INSERT_ID(option_value + 1) WHERE option_name = %s",
-		$option
-	) );
-	$number = (int) $wpdb->get_var( 'SELECT LAST_INSERT_ID()' );
-	wp_cache_delete( $option, 'options' );
-
-	return sprintf( 'EVS-%s-%04d', $year, $number );
-}
-
-function evstar_lead_count_today(): int {
-	$query = new WP_Query( [
-		'post_type'      => EVSTAR_LEAD_TYPE,
-		'post_status'    => 'any',
-		'fields'         => 'ids',
-		'posts_per_page' => 1,
-		'date_query'     => [ [ 'after' => wp_date( 'Y-m-d 00:00:00' ), 'inclusive' => true ] ],
-	] );
-	return (int) $query->found_posts;
-}
-
-function evstar_lead_notify_cap(): int {
-	return defined( 'EVSTAR_LEAD_NOTIFY_DAILY_CAP' ) ? max( 1, (int) EVSTAR_LEAD_NOTIFY_DAILY_CAP ) : 30;
-}
-
-/* --- Admin: list ------------------------------------------------------- */
-
-add_filter( 'manage_' . EVSTAR_LEAD_TYPE . '_posts_columns', function () {
-	return [
-		'cb'              => '<input type="checkbox" />',
-		'evstar_ref'      => 'เลขที่',
-		'evstar_name'     => 'ชื่อ',
-		'evstar_phone'    => 'เบอร์โทร',
-		'evstar_email'    => 'อีเมล',
-		'evstar_interest' => 'สนใจ',
-		'evstar_area'     => 'พื้นที่',
-		'evstar_status'   => 'สถานะ',
-		'date'            => 'วันที่',
-	];
-} );
-
-add_action( 'manage_' . EVSTAR_LEAD_TYPE . '_posts_custom_column', function ( string $column, int $post_id ) {
-	switch ( $column ) {
-		case 'evstar_ref':
-			printf(
-				'<strong><a class="row-title" href="%s">%s</a></strong>',
-				esc_url( (string) get_edit_post_link( $post_id ) ),
-				esc_html( evstar_lead_meta( $post_id, 'reference' ) ?: '#' . $post_id )
-			);
-			break;
-		case 'evstar_name':
-			echo esc_html( evstar_lead_meta( $post_id, 'name' ) );
-			break;
-		case 'evstar_phone':
-			$phone = evstar_lead_meta( $post_id, 'phone' );
-			printf( '<a href="%s">%s</a>', esc_url( evstar_lead_tel( $phone ), [ 'tel' ] ), esc_html( $phone ) );
-			break;
-		case 'evstar_email':
-			$email = evstar_lead_meta( $post_id, 'email' );
-			printf( '<a href="%s">%s</a>', esc_url( 'mailto:' . $email, [ 'mailto' ] ), esc_html( $email ) );
-			break;
-		case 'evstar_interest':
-			echo esc_html( evstar_lead_meta( $post_id, 'model' ) ?: evstar_lead_meta( $post_id, 'property_type' ) );
-			break;
-		case 'evstar_area':
-			echo esc_html( evstar_lead_meta( $post_id, 'area' ) );
-			break;
-		case 'evstar_status':
-			echo evstar_lead_status_badge( evstar_lead_meta( $post_id, 'status' ) ); // phpcs:ignore -- escaped inside
-			break;
-	}
-}, 10, 2 );
-
-add_filter( 'list_table_primary_column', function ( string $column, string $screen ) {
-	return 'edit-' . EVSTAR_LEAD_TYPE === $screen ? 'evstar_ref' : $column;
-}, 10, 2 );
-
-/** No quick edit (it would expose title/status), only open and trash. */
-add_filter( 'post_row_actions', function ( array $actions, WP_Post $post ) {
-	if ( EVSTAR_LEAD_TYPE === $post->post_type ) {
-		unset( $actions['inline hide-if-no-js'], $actions['view'] );
-		if ( isset( $actions['edit'] ) ) {
-			$actions['edit'] = sprintf( '<a href="%s">เปิดดู</a>', esc_url( (string) get_edit_post_link( $post->ID ) ) );
-		}
-	}
-	return $actions;
-}, 10, 2 );
-
-add_filter( 'bulk_actions-edit-' . EVSTAR_LEAD_TYPE, function ( array $actions ) {
-	unset( $actions['edit'] );
-	return $actions;
-} );
-
-/** "All | Published" means nothing here. */
-add_filter( 'views_edit-' . EVSTAR_LEAD_TYPE, function ( array $views ) {
-	unset( $views['publish'] );
-	return $views;
-} );
-
-/** Status filter + CSV export button, next to WordPress's month filter. */
-add_action( 'restrict_manage_posts', function ( string $post_type, string $which ) {
-	if ( EVSTAR_LEAD_TYPE !== $post_type || 'top' !== $which ) {
-		return;
-	}
-	$current = sanitize_key( $_GET['evstar_status'] ?? '' ); // phpcs:ignore WordPress.Security.NonceVerification
-	echo '<select name="evstar_status"><option value="">ทุกสถานะ</option>';
-	foreach ( evstar_lead_statuses() as $value => $label ) {
-		printf( '<option value="%s"%s>%s</option>', esc_attr( $value ), selected( $current, $value, false ), esc_html( $label ) );
-	}
-	echo '</select>';
-
-	if ( current_user_can( 'export_leads' ) ) {
-		wp_nonce_field( 'evstar_export_leads', 'evstar_export_nonce', false );
-		echo '<button type="submit" name="evstar_export" value="1" class="button" style="margin-left:6px">Export CSV</button>';
-	}
-}, 10, 2 );
-
-add_action( 'pre_get_posts', function ( WP_Query $query ) {
-	if ( ! is_admin() || ! $query->is_main_query() || EVSTAR_LEAD_TYPE !== $query->get( 'post_type' ) ) {
-		return;
-	}
-	$status = sanitize_key( $_GET['evstar_status'] ?? '' ); // phpcs:ignore WordPress.Security.NonceVerification
-	if ( $status && isset( evstar_lead_statuses()[ $status ] ) ) {
-		$query->set( 'meta_query', [ [ 'key' => '_evstar_status', 'value' => $status ] ] );
-	}
-} );
-
-/** Number of new leads next to the menu item. */
 add_action( 'admin_menu', function () {
-	global $menu;
-	if ( ! current_user_can( 'edit_leads' ) || ! is_array( $menu ) ) {
-		return;
-	}
-	$count = get_transient( 'evstar_lead_new_count' );
-	if ( false === $count ) {
-		$query = new WP_Query( [
-			'post_type'      => EVSTAR_LEAD_TYPE,
-			'post_status'    => 'publish',
-			'fields'         => 'ids',
-			'posts_per_page' => 1,
-			'meta_query'     => [ [ 'key' => '_evstar_status', 'value' => 'new' ] ],
-		] );
-		$count = (int) $query->found_posts;
-		set_transient( 'evstar_lead_new_count', $count, 5 * MINUTE_IN_SECONDS );
-	}
-	if ( ! $count ) {
-		return;
-	}
-	foreach ( $menu as $index => $item ) {
-		if ( 'edit.php?post_type=' . EVSTAR_LEAD_TYPE === ( $item[2] ?? '' ) ) {
-			$menu[ $index ][0] .= sprintf( ' <span class="awaiting-mod"><span class="pending-count">%d</span></span>', (int) $count );
-			break;
-		}
-	}
+	global $admin_page_hooks;
+	// Under the ACF "ตั้งค่าเว็บไซต์" page when it exists, else under Settings.
+	$parent = isset( $admin_page_hooks['evstar-settings'] ) ? 'evstar-settings' : 'options-general.php';
+	add_submenu_page( $parent, 'ฟอร์มขอใบเสนอราคา', 'ฟอร์มขอใบเสนอราคา', 'manage_options', EVSTAR_QUOTE_PAGE, 'evstar_quote_admin_page' );
 }, 99 );
 
-/* --- Admin: detail screen ---------------------------------------------- */
-
-add_action( 'add_meta_boxes_' . EVSTAR_LEAD_TYPE, function ( WP_Post $post ) {
-	remove_meta_box( 'slugdiv', EVSTAR_LEAD_TYPE, 'normal' );
-	add_meta_box( 'evstar_lead_details', 'ข้อมูลจากแบบฟอร์ม · ' . ( evstar_lead_meta( $post->ID, 'reference' ) ?: '#' . $post->ID ), 'evstar_lead_details_box', EVSTAR_LEAD_TYPE, 'normal', 'high' );
-	add_meta_box( 'evstar_lead_notes', 'บันทึกภายใน', 'evstar_lead_notes_box', EVSTAR_LEAD_TYPE, 'normal', 'default' );
-	add_meta_box( 'evstar_lead_status', 'สถานะ', 'evstar_lead_status_box', EVSTAR_LEAD_TYPE, 'side', 'high' );
-} );
-
-function evstar_lead_details_box( WP_Post $post ): void {
-	echo '<table class="widefat striped evstar-lead-table"><tbody>';
-	printf( '<tr><th>ได้รับเมื่อ</th><td>%s</td></tr>', esc_html( get_the_date( 'j M Y H:i', $post ) ) );
-
-	foreach ( evstar_lead_fields() as $field => [ $label ] ) {
-		$value = evstar_lead_meta( $post->ID, $field );
-		if ( 'phone' === $field ) {
-			$cell = sprintf( '<a href="%s" class="evstar-big">%s</a> %s', esc_url( evstar_lead_tel( $value ), [ 'tel' ] ), esc_html( $value ), evstar_lead_copy_button( $value ) );
-		} elseif ( 'email' === $field ) {
-			$cell = sprintf( '<a href="%s">%s</a> %s', esc_url( 'mailto:' . $value, [ 'mailto' ] ), esc_html( $value ), evstar_lead_copy_button( $value ) );
-		} elseif ( 'note' === $field ) {
-			$cell = '' === $value ? '–' : nl2br( esc_html( $value ) );
-		} else {
-			$cell = '' === $value ? '–' : esc_html( $value );
-		}
-		printf( '<tr><th>%s</th><td>%s</td></tr>', esc_html( $label ), $cell ); // phpcs:ignore -- built from escaped parts
-	}
-
-	$consent = evstar_lead_meta( $post->ID, 'consent_at' );
-	$policy  = evstar_lead_meta( $post->ID, 'policy_version' );
-	printf(
-		'<tr><th>ความยินยอม (PDPA)</th><td>ยินยอมเมื่อ %s%s</td></tr>',
-		esc_html( $consent ?: '–' ),
-		$policy ? esc_html( ' · นโยบายฉบับแก้ไขล่าสุด ' . $policy ) : ''
-	);
-	echo '</tbody></table>';
-	echo '<p class="description">ข้อมูลจากลูกค้าแก้ไขไม่ได้ เพื่อเก็บไว้ตามที่ส่งมาจริง</p>';
+function evstar_quote_admin_url( array $args = [] ): string {
+	global $admin_page_hooks;
+	$base = isset( $admin_page_hooks['evstar-settings'] ) ? 'admin.php' : 'options-general.php';
+	return add_query_arg( array_merge( [ 'page' => EVSTAR_QUOTE_PAGE ], $args ), admin_url( $base ) );
 }
 
-function evstar_lead_notes_box( WP_Post $post ): void {
-	printf(
-		'<textarea name="evstar_notes" rows="6" style="width:100%%" placeholder="เช่น โทรแล้ว 9 ธ.ค. ลูกค้าขอราคา AC006 x2">%s</textarea>',
-		esc_textarea( evstar_lead_meta( $post->ID, 'notes' ) )
-	);
-}
+add_action( 'admin_post_evstar_quote', function () {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( 'ไม่มีสิทธิ์', 403 );
+	}
+	check_admin_referer( 'evstar_quote' );
 
-function evstar_lead_status_box( WP_Post $post ): void {
-	wp_nonce_field( 'evstar_lead_save', 'evstar_lead_nonce' );
-	$current = evstar_lead_meta( $post->ID, 'status' ) ?: 'new';
-	echo '<select name="evstar_status" style="width:100%">';
-	foreach ( evstar_lead_statuses() as $value => $label ) {
-		printf( '<option value="%s"%s>%s</option>', esc_attr( $value ), selected( $current, $value, false ), esc_html( $label ) );
-	}
-	echo '</select>';
-	echo '<p class="description">กด "อัปเดต" ด้านบนเพื่อบันทึกสถานะและบันทึกภายใน</p>';
-}
+	$do     = sanitize_key( $_POST['do'] ?? '' );
+	$notice = '';
+	$today  = evstar_quote_now()->format( 'Ymd' );
 
-add_action( 'save_post_' . EVSTAR_LEAD_TYPE, function ( int $post_id ) {
-	if ( ! isset( $_POST['evstar_lead_nonce'] ) || ! wp_verify_nonce( sanitize_key( $_POST['evstar_lead_nonce'] ), 'evstar_lead_save' ) ) {
-		return; // also skips leads created through the REST endpoint
-	}
-	if ( wp_is_post_autosave( $post_id ) || ! current_user_can( 'edit_post', $post_id ) ) {
-		return;
-	}
-	$status = sanitize_key( $_POST['evstar_status'] ?? '' );
-	if ( isset( evstar_lead_statuses()[ $status ] ) ) {
-		update_post_meta( $post_id, '_evstar_status', $status );
-	}
-	if ( isset( $_POST['evstar_notes'] ) ) {
-		update_post_meta( $post_id, '_evstar_notes', sanitize_textarea_field( wp_unslash( $_POST['evstar_notes'] ) ) );
-	}
-	delete_transient( 'evstar_lead_new_count' );
-} );
+	switch ( $do ) {
+		case 'save':
+			$url      = esc_url_raw( wp_unslash( $_POST['sheet_url'] ?? '' ) );
+			$sheet_id = evstar_quote_sheet_id( $url );
+			$emails   = evstar_quote_parse_emails( wp_unslash( $_POST['notify_emails'] ?? '' ) );
 
-add_action( 'trashed_post', 'evstar_lead_clear_count' );
-add_action( 'untrashed_post', 'evstar_lead_clear_count' );
-add_action( 'deleted_post', 'evstar_lead_clear_count' );
+			if ( '' !== trim( $url ) && '' === $sheet_id ) {
+				$notice = 'error:ลิงก์ Google Sheet ไม่ถูกต้อง — คัดลอกจากแถบที่อยู่ของเบราว์เซอร์ขณะเปิดชีต';
+				break;
+			}
+			$old_id = (string) get_option( 'evstar_quote_sheet_id', '' );
+			$old_to = (array) get_option( 'evstar_quote_notify_emails', [] );
+			update_option( 'evstar_quote_sheet_id', $sheet_id, false );
+			update_option( 'evstar_quote_notify_emails', $emails, false );
 
-function evstar_lead_clear_count( int $post_id ): void {
-	if ( EVSTAR_LEAD_TYPE === get_post_type( $post_id ) || ! get_post( $post_id ) ) {
-		delete_transient( 'evstar_lead_new_count' );
-	}
-}
+			if ( $old_id !== $sheet_id ) {
+				evstar_quote_log( $sheet_id ? 'เปลี่ยน Google Sheet เป็น ' . $sheet_id : 'ลบ Google Sheet' );
+			}
+			if ( $old_to !== $emails ) {
+				evstar_quote_log( 'เปลี่ยนอีเมลแจ้งเตือนเป็น ' . ( $emails ? implode( ', ', $emails ) : '(ว่าง)' ) );
+			}
+			$notice = 'success:บันทึกแล้ว';
+			break;
 
-/** Hide the parts of the Publish box that make no sense for a lead. */
-add_action( 'admin_head', function () {
-	$screen = get_current_screen();
-	if ( ! $screen || EVSTAR_LEAD_TYPE !== $screen->post_type ) {
-		return;
-	}
-	echo '<style>
-		.post-type-quote_request #minor-publishing,
-		.post-type-quote_request .page-title-action { display: none; }
-		.evstar-lead-table th { width: 170px; font-weight: 600; }
-		.evstar-lead-table td, .evstar-lead-table th { padding: 10px 12px; vertical-align: top; }
-		.evstar-big { font-size: 1.15em; font-weight: 600; }
-		.evstar-badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; line-height: 1.7; white-space: nowrap; }
-		.evstar-badge--new { background: #FCEFCB; color: #6B4A00; font-weight: 600; }
-		.evstar-badge--contacted { background: #E5EEF9; color: #1D4E89; }
-		.evstar-badge--quoted { background: #EEE6F8; color: #5B3A8C; }
-		.evstar-badge--won { background: #E3F4E8; color: #1E6B39; }
-		.evstar-badge--lost { background: #EEEEEE; color: #555; }
-		.evstar-copy { margin-left: 6px !important; vertical-align: middle; }
-	</style>';
-	echo '<script>
-		document.addEventListener("click", function (e) {
-			var b = e.target.closest(".evstar-copy");
-			if (!b) return;
-			e.preventDefault();
-			navigator.clipboard.writeText(b.dataset.copy).then(function () {
-				var t = b.textContent; b.textContent = "คัดลอกแล้ว";
-				setTimeout(function () { b.textContent = t; }, 1500);
-			});
-		});
-	</script>';
-} );
+		case 'clear_day':
+			$date = preg_replace( '/\D/', '', (string) ( $_POST['date'] ?? '' ) );
+			if ( $date === $today ) {
+				$notice = 'error:ตัวนับของวันนี้ล้างได้จากปุ่ม "รีเซ็ตตัวนับวันนี้" เท่านั้น';
+				break;
+			}
+			if ( evstar_quote_delete_counters( [ $date ] ) ) {
+				evstar_quote_log( 'ล้างตัวนับวันที่ ' . $date );
+			}
+			$notice = 'success:ล้างตัวนับวันที่ ' . $date . ' แล้ว';
+			break;
 
-function evstar_lead_status_badge( string $status ): string {
-	$statuses = evstar_lead_statuses();
-	$status   = isset( $statuses[ $status ] ) ? $status : 'new';
-	return sprintf( '<span class="evstar-badge evstar-badge--%s">%s</span>', esc_attr( $status ), esc_html( $statuses[ $status ] ) );
-}
+		case 'clear_previous':
+			$old = array_filter( array_keys( evstar_quote_counters() ), fn( $date ) => $date !== $today );
+			$n   = evstar_quote_delete_counters( $old );
+			if ( $n ) {
+				evstar_quote_log( 'ล้างตัวนับวันก่อนหน้า ' . $n . ' วัน' );
+			}
+			$notice = 'success:ล้างตัวนับวันก่อนหน้าแล้ว (' . $n . ' วัน)';
+			break;
 
-function evstar_lead_copy_button( string $value ): string {
-	return '' === $value ? '' : sprintf( '<button type="button" class="button button-small evstar-copy" data-copy="%s">คัดลอก</button>', esc_attr( $value ) );
-}
-
-/** "081-234-5678" → "tel:+66812345678" */
-function evstar_lead_tel( string $phone ): string {
-	$digits = preg_replace( '/[^\d+]/', '', $phone );
-	if ( str_starts_with( $digits, '0' ) ) {
-		$digits = '+66' . substr( $digits, 1 );
-	}
-	return 'tel:' . $digits;
-}
-
-/* --- CSV export -------------------------------------------------------- */
-
-add_action( 'load-edit.php', function () {
-	if ( empty( $_GET['evstar_export'] ) || EVSTAR_LEAD_TYPE !== ( $_GET['post_type'] ?? '' ) ) {
-		return;
-	}
-	if ( ! current_user_can( 'export_leads' ) ) {
-		wp_die( 'ไม่มีสิทธิ์ส่งออกข้อมูล', 403 );
-	}
-	check_admin_referer( 'evstar_export_leads', 'evstar_export_nonce' );
-
-	// Same filters as the list: month, status, search.
-	$args = [
-		'post_type'      => EVSTAR_LEAD_TYPE,
-		'post_status'    => 'publish',
-		'posts_per_page' => -1,
-		'orderby'        => 'date',
-		'order'          => 'DESC',
-		'no_found_rows'  => true,
-	];
-	$month = preg_replace( '/\D/', '', (string) ( $_GET['m'] ?? '' ) );
-	if ( 6 === strlen( $month ) ) {
-		$args['m'] = $month;
-	}
-	$status = sanitize_key( $_GET['evstar_status'] ?? '' );
-	if ( $status && isset( evstar_lead_statuses()[ $status ] ) ) {
-		$args['meta_query'] = [ [ 'key' => '_evstar_status', 'value' => $status ] ];
-	}
-	$search = sanitize_text_field( wp_unslash( $_GET['s'] ?? '' ) );
-	if ( '' !== $search ) {
-		$args['s'] = $search;
+		case 'reset_today':
+			if ( 'RESET' !== trim( (string) ( $_POST['confirm'] ?? '' ) ) ) {
+				$notice = 'error:พิมพ์ RESET เพื่อยืนยันการรีเซ็ตตัวนับวันนี้';
+				break;
+			}
+			if ( evstar_quote_delete_counters( [ $today ] ) ) {
+				evstar_quote_log( 'รีเซ็ตตัวนับวันนี้ (' . $today . ')' );
+			}
+			$notice = 'success:รีเซ็ตตัวนับวันนี้แล้ว คำขอถัดไปจะเริ่มที่ 001';
+			break;
 	}
 
-	$posts    = get_posts( $args );
-	$statuses = evstar_lead_statuses();
-	$fields   = evstar_lead_fields();
-
-	nocache_headers();
-	header( 'Content-Type: text/csv; charset=utf-8' );
-	header( 'Content-Disposition: attachment; filename="evstar-leads-' . wp_date( 'Ymd-His' ) . '.csv"' );
-
-	$out = fopen( 'php://output', 'w' );
-	fwrite( $out, "\xEF\xBB\xBF" ); // BOM: Excel on Windows reads the file as UTF-8, so Thai shows correctly
-
-	$header = [ 'เลขที่', 'วันที่', 'สถานะ' ];
-	foreach ( $fields as [ $label ] ) {
-		$header[] = $label;
-	}
-	$header[] = 'บันทึกภายใน';
-	$header[] = 'ยินยอม (PDPA) เมื่อ';
-	fputcsv( $out, $header );
-
-	foreach ( $posts as $post ) {
-		$status = evstar_lead_meta( $post->ID, 'status' );
-		$row    = [
-			evstar_lead_meta( $post->ID, 'reference' ),
-			get_the_date( 'Y-m-d H:i', $post ),
-			$statuses[ $status ] ?? $status,
-		];
-		foreach ( array_keys( $fields ) as $field ) {
-			$value = evstar_lead_meta( $post->ID, $field );
-			// Phone as text, or Excel drops the leading 0.
-			$row[] = 'phone' === $field && '' !== $value ? '="' . str_replace( '"', '', $value ) . '"' : evstar_csv_safe( $value );
-		}
-		$row[] = evstar_csv_safe( evstar_lead_meta( $post->ID, 'notes' ) );
-		$row[] = evstar_lead_meta( $post->ID, 'consent_at' );
-		fputcsv( $out, $row );
-	}
-
-	fclose( $out );
+	wp_safe_redirect( evstar_quote_admin_url( [ 'evstar_notice' => rawurlencode( $notice ) ] ) );
 	exit;
 } );
 
-/** Text typed by visitors must not run as a spreadsheet formula. */
-function evstar_csv_safe( string $value ): string {
-	return '' !== $value && in_array( $value[0], [ '=', '+', '-', '@', "\t", "\r" ], true ) ? "'" . $value : $value;
-}
-
-/* --- ฝ่ายขาย: land on the leads, no dashboard --------------------------- */
-
-add_filter( 'login_redirect', function ( $redirect, $requested, $user ) {
-	if ( $user instanceof WP_User && in_array( 'evstar_sales', (array) $user->roles, true ) ) {
-		return admin_url( 'edit.php?post_type=' . EVSTAR_LEAD_TYPE );
-	}
-	return $redirect;
-}, 10, 3 );
-
-add_action( 'admin_menu', function () {
-	if ( current_user_can( 'edit_leads' ) && ! current_user_can( 'edit_posts' ) ) {
-		remove_menu_page( 'index.php' );
-	}
-}, 99 );
-
-add_action( 'load-index.php', function () {
-	if ( current_user_can( 'edit_leads' ) && ! current_user_can( 'edit_posts' ) ) {
-		wp_safe_redirect( admin_url( 'edit.php?post_type=' . EVSTAR_LEAD_TYPE ) );
-		exit;
-	}
-} );
-
-/* --- Retention (PDPA) -------------------------------------------------- */
-
-add_action( 'init', function () {
-	$enabled = defined( 'EVSTAR_LEAD_RETENTION_DAYS' ) && (int) EVSTAR_LEAD_RETENTION_DAYS > 0;
-	$next    = wp_next_scheduled( 'evstar_lead_cleanup' );
-	if ( $enabled && ! $next ) {
-		wp_schedule_event( time() + HOUR_IN_SECONDS, 'daily', 'evstar_lead_cleanup' );
-	} elseif ( ! $enabled && $next ) {
-		wp_unschedule_event( $next, 'evstar_lead_cleanup' );
-	}
-} );
-
-add_action( 'evstar_lead_cleanup', function () {
-	if ( ! defined( 'EVSTAR_LEAD_RETENTION_DAYS' ) || (int) EVSTAR_LEAD_RETENTION_DAYS <= 0 ) {
+function evstar_quote_admin_page(): void {
+	if ( ! current_user_can( 'manage_options' ) ) {
 		return;
 	}
-	$ids = get_posts( [
-		'post_type'      => EVSTAR_LEAD_TYPE,
-		'post_status'    => 'any',
-		'fields'         => 'ids',
-		'posts_per_page' => 200,
-		'no_found_rows'  => true,
-		'date_query'     => [ [ 'before' => (int) EVSTAR_LEAD_RETENTION_DAYS . ' days ago' ] ],
-	] );
-	foreach ( $ids as $id ) {
+	$settings  = evstar_quote_settings();
+	$counters  = evstar_quote_counters();
+	$today     = evstar_quote_now()->format( 'Ymd' );
+	$sa_email  = defined( 'EVSTAR_GOOGLE_SA_EMAIL' ) ? (string) EVSTAR_GOOGLE_SA_EMAIL : '';
+	$log       = (array) get_option( 'evstar_quote_log', [] );
+	$action    = esc_url( admin_url( 'admin-post.php' ) );
+
+	$form_open = function ( string $do, string $extra = '' ) use ( $action ) {
+		printf( '<form method="post" action="%s" %s>', $action, $extra ); // phpcs:ignore -- escaped above / static
+		echo '<input type="hidden" name="action" value="evstar_quote">';
+		printf( '<input type="hidden" name="do" value="%s">', esc_attr( $do ) );
+		wp_nonce_field( 'evstar_quote' );
+	};
+
+	echo '<div class="wrap"><h1>ฟอร์มขอใบเสนอราคา</h1>';
+
+	$notice = isset( $_GET['evstar_notice'] ) ? rawurldecode( (string) wp_unslash( $_GET['evstar_notice'] ) ) : ''; // phpcs:ignore
+	if ( $notice && str_contains( $notice, ':' ) ) {
+		[ $type, $text ] = explode( ':', $notice, 2 );
+		printf( '<div class="notice notice-%s is-dismissible"><p>%s</p></div>', 'error' === $type ? 'error' : 'success', esc_html( $text ) );
+	}
+
+	echo '<p>คำขอใบเสนอราคาจากเว็บไซต์จะถูกบันทึกลง Google Sheet (แท็บ <code>Leads</code>) และส่งอีเมลแจ้งเตือนไปยังอีเมลด้านล่าง หน้านี้แก้ไขได้เฉพาะผู้ดูแลระบบ</p>';
+
+	/* Settings */
+	$form_open( 'save' );
+	echo '<table class="form-table" role="presentation"><tbody>';
+
+	echo '<tr><th scope="row"><label for="evstar-sheet-url">ลิงก์ Google Sheet</label></th><td>';
+	printf( '<input id="evstar-sheet-url" name="sheet_url" type="url" class="large-text" value="%s" placeholder="https://docs.google.com/spreadsheets/d/…">', esc_attr( $settings['sheetUrl'] ) );
+	if ( $settings['sheetUrl'] ) {
+		printf( ' <p><a href="%s" target="_blank" rel="noopener">เปิดชีต ↗</a></p>', esc_url( $settings['sheetUrl'] ) );
+	}
+	echo '<p class="description">คัดลอกลิงก์จากแถบที่อยู่ของเบราว์เซอร์ขณะเปิดชีต — เว็บไซต์จะสร้างแท็บ <code>Leads</code> หัวตาราง และตัวเลือกสถานะให้อัตโนมัติเมื่อมีคำขอแรก</p>';
+	if ( $sa_email ) {
+		printf(
+			'<p class="description"><strong>ต้องแชร์ชีตให้</strong> <code>%1$s</code> เป็น <strong>ผู้แก้ไข (Editor)</strong> <button type="button" class="button button-small" onclick="navigator.clipboard.writeText(\'%1$s\');this.textContent=\'คัดลอกแล้ว\'">คัดลอก</button> — ไม่เช่นนั้นเว็บไซต์จะบันทึกลงชีตไม่ได้ (อีเมลแจ้งเตือนยังส่งตามปกติ)</p>',
+			esc_attr( $sa_email )
+		);
+	} else {
+		echo '<p class="description" style="color:#b32d2e">ยังไม่ได้ตั้งค่า <code>EVSTAR_GOOGLE_SA_EMAIL</code> ใน wp-config.php (อีเมลของ service account ที่ต้องแชร์ชีตให้)</p>';
+	}
+	echo '</td></tr>';
+
+	echo '<tr><th scope="row"><label for="evstar-notify">อีเมลแจ้งเตือน</label></th><td>';
+	printf( '<textarea id="evstar-notify" name="notify_emails" rows="3" class="large-text" placeholder="sales@example.com">%s</textarea>', esc_textarea( implode( "\n", $settings['notifyTo'] ) ) );
+	echo '<p class="description">บรรทัดละหนึ่งอีเมล ทุกอีเมลจะได้รับแจ้งเมื่อมีคำขอใหม่ (กด "ตอบกลับ" ในอีเมลเพื่อติดต่อลูกค้าได้โดยตรง)</p>';
+	echo '</td></tr>';
+
+	echo '</tbody></table>';
+	submit_button( 'บันทึก' );
+	echo '</form>';
+
+	/* Counters */
+	echo '<hr><h2>เลขอ้างอิงรายวัน</h2>';
+	echo '<p>เลขอ้างอิงมีรูปแบบ <code>EVS-ปปดดวว-ลำดับ</code> เช่น <code>EVS-261209-001</code> และเริ่มที่ 001 ทุกวัน ตัวนับที่เก่ากว่า ' . (int) EVSTAR_QUOTE_KEEP_DAYS . ' วันจะถูกลบอัตโนมัติ</p>';
+
+	if ( ! $counters ) {
+		echo '<p><em>ยังไม่มีคำขอ</em></p>';
+	} else {
+		echo '<table class="widefat striped" style="max-width:640px"><thead><tr><th>วันที่</th><th>จำนวนคำขอ</th><th>เลขล่าสุด</th><th></th></tr></thead><tbody>';
+		foreach ( $counters as $date => $count ) {
+			$d     = DateTimeImmutable::createFromFormat( 'Ymd', $date, new DateTimeZone( EVSTAR_QUOTE_TZ ) );
+			$label = $d ? $d->format( 'j M Y' ) : $date;
+			printf(
+				'<tr><td>%s%s</td><td>%d</td><td><code>%s</code></td><td>',
+				esc_html( $label ),
+				$date === $today ? ' <strong>(วันนี้)</strong>' : '',
+				(int) $count,
+				esc_html( $count ? sprintf( 'EVS-%s-%03d', substr( $date, 2 ), $count ) : '–' )
+			);
+			if ( $date !== $today ) {
+				$form_open( 'clear_day', 'style="margin:0" onsubmit="return confirm(\'ล้างตัวนับวันที่ ' . esc_js( $label ) . '?\')"' );
+				printf( '<input type="hidden" name="date" value="%s"><button class="button-link button-link-delete">ล้าง</button></form>', esc_attr( $date ) );
+			}
+			echo '</td></tr>';
+		}
+		echo '</tbody></table>';
+
+		$form_open( 'clear_previous', 'style="margin-top:12px" onsubmit="return confirm(\'ล้างตัวนับของวันก่อนหน้าทั้งหมด (ยกเว้นวันนี้)?\')"' );
+		echo '<button class="button">ล้างตัวนับวันก่อนหน้าทั้งหมด</button> <span class="description">ใช้ล้างตัวนับจากการทดสอบ ไม่กระทบเลขของวันนี้</span></form>';
+	}
+
+	echo '<h3 style="margin-top:28px">รีเซ็ตตัวนับวันนี้</h3>';
+	echo '<p style="color:#b32d2e"><strong>ระวัง:</strong> หากวันนี้มีคำขอจริงแล้ว เลขอ้างอิงจะซ้ำกับที่ส่งไปแล้ว ใช้เฉพาะเมื่อวันนี้มีแต่คำขอทดสอบ</p>';
+	$form_open( 'reset_today' );
+	echo '<input name="confirm" type="text" placeholder="พิมพ์ RESET" autocomplete="off" style="width:140px"> <button class="button button-secondary">รีเซ็ตตัวนับวันนี้</button></form>';
+
+	if ( $log ) {
+		echo '<hr><h2>ประวัติการเปลี่ยนแปลง</h2><ul>';
+		foreach ( array_slice( $log, 0, 10 ) as $entry ) {
+			printf( '<li>%s · %s · %s</li>', esc_html( $entry['time'] ?? '' ), esc_html( $entry['user'] ?? '' ), esc_html( $entry['action'] ?? '' ) );
+		}
+		echo '</ul>';
+	}
+
+	echo '</div>';
+}
+
+/* --- Upgrade from v0.2.0 (leads stored in WordPress) -------------------- */
+
+add_action( 'admin_init', function () {
+	if ( get_option( 'evstar_quote_version' ) === EVSTAR_CORE_VERSION ) {
+		return;
+	}
+
+	// Remove the old lead post type's data, role, caps and counters.
+	$old = get_posts( [ 'post_type' => 'quote_request', 'post_status' => [ 'any', 'trash' ], 'posts_per_page' => -1, 'fields' => 'ids' ] );
+	foreach ( $old as $id ) {
 		wp_delete_post( $id, true );
 	}
+	remove_role( 'evstar_sales' );
+	$caps = [ 'edit_leads', 'edit_others_leads', 'edit_published_leads', 'edit_private_leads', 'publish_leads', 'read_private_leads', 'delete_leads', 'delete_others_leads', 'delete_published_leads', 'delete_private_leads', 'export_leads' ];
+	foreach ( [ 'administrator', 'editor' ] as $role_name ) {
+		$role = get_role( $role_name );
+		if ( $role ) {
+			foreach ( $caps as $cap ) {
+				$role->remove_cap( $cap );
+			}
+		}
+	}
+	global $wpdb;
+	$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( 'evstar_lead_seq_' ) . '%' ) );
+	delete_option( 'evstar_leads_version' );
+	delete_transient( 'evstar_lead_new_count' );
+	wp_clear_scheduled_hook( 'evstar_lead_cleanup' );
+
+	update_option( 'evstar_quote_version', EVSTAR_CORE_VERSION, false );
 } );
 
-/* --- Setup warning ----------------------------------------------------- */
+/* --- Setup warnings ----------------------------------------------------- */
 
 add_action( 'admin_notices', function () {
-	if ( current_user_can( 'manage_options' ) && ( ! defined( 'EVSTAR_LEAD_SECRET' ) || strlen( (string) EVSTAR_LEAD_SECRET ) < 16 ) ) {
-		echo '<div class="notice notice-warning"><p><strong>EVSTAR Core:</strong> ยังไม่ได้ตั้งค่า <code>EVSTAR_LEAD_SECRET</code> ใน wp-config.php — แบบฟอร์มขอใบเสนอราคาจะยังบันทึกลงระบบไม่ได้</p></div>';
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	$missing = [];
+	if ( ! defined( 'EVSTAR_LEAD_SECRET' ) || strlen( (string) EVSTAR_LEAD_SECRET ) < 16 ) {
+		$missing[] = '<code>EVSTAR_LEAD_SECRET</code> ใน wp-config.php';
+	}
+	$settings = evstar_quote_settings();
+	if ( ! $settings['sheetId'] || ! $settings['notifyTo'] ) {
+		$missing[] = sprintf( 'ลิงก์ Google Sheet และอีเมลแจ้งเตือนใน <a href="%s">ฟอร์มขอใบเสนอราคา</a>', esc_url( evstar_quote_admin_url() ) );
+	}
+	if ( $missing ) {
+		echo '<div class="notice notice-warning"><p><strong>EVSTAR Core:</strong> แบบฟอร์มขอใบเสนอราคายังตั้งค่าไม่ครบ — ' . implode( ' และ ', $missing ) . '</p></div>'; // phpcs:ignore -- static + escaped
 	}
 } );
